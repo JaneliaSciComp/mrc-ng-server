@@ -239,6 +239,72 @@ changed (v4) and the precomputed layout moved under `precomputed/`; old entries
 read as `incompatible` and a plain `mrc-pyramid build` rebuilds them. Build into
 a fresh `--cache-root` and swap to avoid the single-resolution window.
 
+### Cropped views
+
+To load only part of a volume — say, around one annotation — use a cropped
+variant of the OME-Zarr route. Both are request-time views over the **existing**
+cache: nothing is rebuilt, nothing new is written, and a cache built before this
+landed works as is.
+
+```
+zarr3://https://host/omezarr-crop/<x0>_<x1>_<y0>_<y1>_<z0>_<z1>/<relpath>
+zarr3://https://host/omezarr-obb/<cx>_<cy>_<cz>_<ux>_<uy>_<uz>_<vx>_<vy>_<vz>_<wx>_<wy>_<wz>/<relpath>
+```
+
+Coordinates are **level-0 voxel indices** (x, y, z). Voxel `i` is centred on
+coordinate `i`, the OME-Zarr convention (a level with factor `f` has its voxel
+`g` centred on `g*f + (f-1)/2`).
+
+**`/omezarr-crop/`** takes a half-open box `[x0,x1) × [y0,y1) × [z0,z1)`.
+
+- Level 0 (read from the MRC) is exactly that box.
+- Cached levels are widened to whole chunks, so each crop chunk is a cached
+  chunk file at a shifted index: still served straight from the cache, still
+  `immutable`. They can extend up to a chunk beyond the box, and coarse levels
+  hold little data, so this costs almost nothing.
+- Every array shrinks to its window, and each level's `translation` is shifted
+  by the window's origin, so a voxel keeps the physical position it has in the
+  full volume. Annotations made in a cropped view are in the full volume's
+  coordinates.
+
+**`/omezarr-obb/`** takes an *oriented* box: a centre `c` and three half-axis
+vectors `u`, `v`, `w`: the box is every point `c + s·u + t·v + r·w` with `s`,
+`t` and `r` each in `[-1, 1]`. Rotation and anisotropic voxels are folded into the vectors. A
+tilted box's bounding box is several times its volume, so this serves only the
+box:
+
+- the window is the box's bounding box, exactly as above;
+- chunks that do not touch the box are **404**;
+- chunks that straddle its edge are read and the voxels outside the box are set
+  to **0**, at every level (a coarse voxel is kept when its centre is within
+  half its width of the box). The cached chunk file is never modified: the mask
+  is applied to a copy in memory;
+- chunks wholly inside the box are served untouched.
+
+Things to know:
+
+- **A loading limit, not access control.** The box is whatever the URL says.
+- **Zero is the fill**, the same as Zarr's `fill_value` and the edge padding. For
+  float tomograms it is mid-range, not black; the viewer's contrast window
+  decides how it looks.
+- **Masked chunks are sent whole.** Culling saves the chunks that miss the box;
+  an edge chunk still costs a full chunk of bandwidth (mostly zeros). Neuroglancer's
+  bounds remain the bounding box.
+- **Cached levels need a valid cache.** With none, both routes serve level 0
+  only, like `/omezarr`.
+- **Errors:** a malformed or empty box is `400`; a box wholly outside the volume,
+  a chunk outside the window, or a level the cache lacks is `404`.
+- **Pose precision:** a few decimals is far below a voxel; write the numbers
+  plainly (`-0.28906`, not `-2.89e-1`). `parse_obb` accepts exponents, rejects
+  non-finite or absurd values, and rejects degenerate (zero-length or
+  coplanar) axes.
+- The access log gains a `crop` field. For `/omezarr-obb/` it is the derived
+  bounding box.
+
+The geometry is in `src/mrcng/crop.py` (windows, metadata) and
+`src/mrcng/obb.py` (box tests); the design is in
+[docs/superpowers/specs/2026-12-11-cropped-omezarr-design.md](docs/superpowers/specs/2026-12-11-cropped-omezarr-design.md).
+
 ### Image stacks (tilt series, gain references)
 
 A tilt series' z axis is a tilt *index*, not a spatial axis, so it gets

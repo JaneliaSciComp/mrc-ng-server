@@ -8,6 +8,7 @@ on the request path.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import re
@@ -21,7 +22,7 @@ from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-from mrcng import omezarr
+from mrcng import crop as cropmod, obb as obbmod, omezarr
 from mrcng.fingerprint import Params, Validity
 from mrcng.mrcheader import MrcFormatError
 from mrcng.paths import resolve_source, PathNotAllowed, dataset_id, cache_dir_for
@@ -84,11 +85,15 @@ def _cache_dir_for(settings, relpath: str) -> Path:
     return cache_dir_for(settings.cache_root, dataset_id(relpath))
 
 
-def _log_access(relpath: str, scale_key: str, chunk: str, cache_hit: bool, start: float) -> None:
-    _access_logger.info(json.dumps({
+def _log_access(relpath: str, scale_key: str, chunk: str, cache_hit: bool, start: float,
+                crop: "cropmod.Crop | None" = None) -> None:
+    entry = {
         "relpath": relpath, "scale_key": scale_key, "chunk": chunk,
         "cache_hit": cache_hit, "duration_ms": round((time.monotonic() - start) * 1000, 2),
-    }))
+    }
+    if crop is not None:
+        entry["crop"] = cropmod.format_crop(crop)
+    _access_logger.info(json.dumps(entry))
 
 
 def get_app() -> FastAPI:
@@ -152,6 +157,33 @@ def create_app(settings) -> FastAPI:
 
     @app.get("/omezarr/{full_path:path}")
     async def dispatch_omezarr(full_path: str):
+        return await _dispatch_omezarr(full_path, None)
+
+    # The same store, cropped to a box (level-0 voxels, x0_x1_y0_y1_z0_z1): the
+    # arrays shrink to the chunks that intersect it and keep their physical
+    # coordinates. A loading limit, not access control: the box is whatever the
+    # URL says. See mrcng/crop.py.
+    @app.get("/omezarr-crop/{crop}/{full_path:path}")
+    async def dispatch_omezarr_crop(crop: str, full_path: str):
+        try:
+            box = cropmod.parse_crop(crop)
+        except ValueError:
+            return Response(status_code=400)
+        return await _dispatch_omezarr(full_path, box)
+
+    # The same, restricted to a rotated box: the served window is the box's
+    # bounding box, chunks that miss the box are 404, and voxels outside it in
+    # the chunks that straddle its edge are zero. A loading limit, not access
+    # control (the box is whatever the URL says). See mrcng/obb.py.
+    @app.get("/omezarr-obb/{spec}/{full_path:path}")
+    async def dispatch_omezarr_obb(spec: str, full_path: str):
+        try:
+            box = obbmod.parse_obb(spec)
+        except ValueError:
+            return Response(status_code=400)
+        return await _dispatch_omezarr(full_path, box)
+
+    async def _dispatch_omezarr(full_path: str, crop):
         seg = full_path.split("/")
 
         # <relpath>/<level>/c/<kz>/<ky>/<kx> -- unambiguous: relpath must be a
@@ -160,7 +192,7 @@ def create_app(settings) -> FastAPI:
                 and all(_INT_RE.match(s) for s in (seg[-5], seg[-3], seg[-2], seg[-1]))):
             return await _serve_zarr_chunk(
                 settings, fd_cache, semaphore, "/".join(seg[:-5]),
-                int(seg[-5]), int(seg[-3]), int(seg[-2]), int(seg[-1]),
+                int(seg[-5]), int(seg[-3]), int(seg[-2]), int(seg[-1]), crop,
             )
 
         if seg[-1] == "zarr.json":
@@ -173,8 +205,8 @@ def create_app(settings) -> FastAPI:
                 except PathNotAllowed:
                     pass
                 else:
-                    return await _serve_zarr_metadata(settings, fd_cache, relpath, int(seg[-2]))
-            return await _serve_zarr_metadata(settings, fd_cache, "/".join(seg[:-1]), None)
+                    return await _serve_zarr_metadata(settings, fd_cache, relpath, int(seg[-2]), crop)
+            return await _serve_zarr_metadata(settings, fd_cache, "/".join(seg[:-1]), None, crop)
 
         return Response(status_code=404)   # includes .zattrs/.zgroup/.zarray v2 probes
 
@@ -356,10 +388,23 @@ def _cached_file_response(settings, chunk_path: Path) -> Response:
     )
 
 
-async def _serve_zarr_metadata(settings, fd_cache: FdCache, relpath: str, level: int | None) -> Response:
+def _resolve_selection(sel, size0_xyz):
+    """A request's crop or oriented box -> (Crop clamped to the volume, Obb or
+    None). ValueError when it misses the volume."""
+    if isinstance(sel, obbmod.Obb):
+        return obbmod.aabb(sel, size0_xyz), sel
+    return cropmod.clamp(sel, size0_xyz), None
+
+
+async def _serve_zarr_metadata(settings, fd_cache: FdCache, relpath: str, level: int | None,
+                               crop=None) -> Response:
     """Group zarr.json (level None) or one level's array zarr.json. Cached and
     valid for omezarr: the build's file, verbatim. Otherwise a single-level
-    document from the live header, mirroring the uncached precomputed info."""
+    document from the live header, mirroring the uncached precomputed info.
+
+    With ``crop``, the document is generated instead (the cached ones describe
+    the whole volume): the same levels, shrunk to the crop's windows. 404 when
+    the box is wholly outside the volume."""
     start = time.monotonic()
     try:
         path = resolve_source(settings.source_root, relpath)
@@ -375,7 +420,26 @@ async def _serve_zarr_metadata(settings, fd_cache: FdCache, relpath: str, level:
             cache_dir = _cache_dir_for(settings, relpath)
             fp = _valid_fp(handle, cache_dir, _current_params(settings, hdr), "omezarr")
             cache_hit = fp is not None
-            if cache_hit:
+            if crop is not None:
+                scales = cropmod.scales_from_fingerprint(fp, (hdr.nx, hdr.ny, hdr.nz))
+                if level is not None and level >= len(scales):
+                    return Response(status_code=404)
+                try:
+                    # An oriented box serves its bounding box's window; the mask
+                    # is applied to chunk bytes, so the metadata is the same.
+                    box, _ = _resolve_selection(crop, (hdr.nx, hdr.ny, hdr.nz))
+                    if level is None:
+                        doc = cropmod.cropped_group_json(
+                            hdr, scales, settings.chunk_size, box, name=relpath.rsplit("/", 1)[-1])
+                    else:
+                        doc = cropmod.cropped_array_json(hdr, scales, level, settings.chunk_size, box)
+                except ValueError:
+                    return Response(status_code=404)     # box outside the volume
+                crop = box                                # for the log line below
+                body = json.dumps(doc).encode()
+                base = _fingerprint_etag(fp) if cache_hit else _source_etag(hdr)
+                etag = f'{base[:-1]}-c{cropmod.format_crop(box)}"'
+            elif cache_hit:
                 if level is not None and level > len(fp["scales"]):
                     return Response(status_code=404)
                 try:
@@ -389,7 +453,7 @@ async def _serve_zarr_metadata(settings, fd_cache: FdCache, relpath: str, level:
                     cache_hit = False
                 else:
                     etag = _fingerprint_etag(fp)
-            if not cache_hit:
+            if crop is None and not cache_hit:
                 if level not in (None, 0):
                     return Response(status_code=404)
                 scales = plan_scales((hdr.nx, hdr.ny, hdr.nz), min_axis_size=32, max_levels=1)
@@ -402,7 +466,7 @@ async def _serve_zarr_metadata(settings, fd_cache: FdCache, relpath: str, level:
     except MrcFormatError as e:
         return _header_error_response(e)
 
-    _log_access(relpath, rel, "", cache_hit, start)
+    _log_access(relpath, rel, "", cache_hit, start, crop)
     return Response(
         content=body,
         media_type="application/json",
@@ -410,8 +474,38 @@ async def _serve_zarr_metadata(settings, fd_cache: FdCache, relpath: str, level:
     )
 
 
+def _mask_tag(obb) -> str:
+    """Short digest of the box, folded into masked chunks' ETags."""
+    return hashlib.sha1(obbmod.format_obb(obb).encode()).hexdigest()[:8]
+
+
+def _masked_response(arr: np.ndarray, base_etag: str, obb, extra_headers: dict | None = None) -> Response:
+    headers = {
+        # Depends on the source (or its cache) and on the box in the URL.
+        "Cache-Control": "no-cache, must-revalidate",
+        "ETag": f'{base_etag[:-1]}-m{_mask_tag(obb)}"',
+    }
+    headers.update(extra_headers or {})
+    return Response(content=encode_chunk(np.ascontiguousarray(arr)),
+                    media_type="application/octet-stream", headers=headers)
+
+
+def _zero_outside(arr: np.ndarray, region, eobb, factors) -> None:
+    """Zero, in place, the voxels of ``arr`` (a padded chunk whose valid part is
+    ``region``) that lie outside the box. Padding beyond ``region`` is already 0."""
+    x0, x1, y0, y1, z0, z1 = region
+    keep = obbmod.keep_mask(eobb, (x0, y0, z0), (z1 - z0, y1 - y0, x1 - x0), factors)
+    sub = arr[: z1 - z0, : y1 - y0, : x1 - x0]
+    sub[~keep] = 0
+
+
 async def _serve_zarr_chunk(settings, fd_cache: FdCache, semaphore: asyncio.Semaphore,
-                            relpath: str, level: int, kz: int, ky: int, kx: int) -> Response:
+                            relpath: str, level: int, kz: int, ky: int, kx: int,
+                            crop=None) -> Response:
+    """One OME-Zarr chunk. ``crop`` is None (the plain store), a Crop (the store
+    cropped to that box: level 0 read from inside it, cached levels remapped by
+    the window offset) or an Obb (the same, plus: chunks that miss the box are
+    404 and voxels outside it in straddling chunks are zero)."""
     start = time.monotonic()
     try:
         path = resolve_source(settings.source_root, relpath)
@@ -420,15 +514,50 @@ async def _serve_zarr_chunk(settings, fd_cache: FdCache, semaphore: asyncio.Sema
 
     cx, cy, cz = settings.chunk_size
     chunk_label = f"{kz}/{ky}/{kx}"
+    box = eobb = None            # the crop window's Crop, and the level-grown Obb
+    obb = crop if isinstance(crop, obbmod.Obb) else None
+    straddle = False
+    region = factors = None
     try:
         with fd_cache.open(path) as handle:
             fd, hdr = handle.fd, handle.hdr
-            if level == 0:
-                try:
-                    x0, x1, y0, y1, z0, z1 = omezarr.chunk_region(
-                        (hdr.nx, hdr.ny, hdr.nz), settings.chunk_size, kz, ky, kx)
-                except ValueError:
+            size0 = (hdr.nx, hdr.ny, hdr.nz)
+            cache_dir = _cache_dir_for(settings, relpath)
+            fp = None
+            if level > 0:
+                fp = _valid_fp(handle, cache_dir, _current_params(settings, hdr), "omezarr")
+                if fp is None or level > len(fp["scales"]):
                     return Response(status_code=404)
+
+            if crop is not None:
+                try:
+                    box, _ = _resolve_selection(crop, size0)
+                    scales = cropmod.scales_from_fingerprint(fp, size0)
+                    window = cropmod.windows(box, scales, settings.chunk_size)[level]
+                    region = cropmod.window_chunk_region(window, (kx, ky, kz), settings.chunk_size)
+                    if level > 0:
+                        sx, sy, sz = cropmod.to_source_chunk((kx, ky, kz), window, settings.chunk_size)
+                except ValueError:
+                    return Response(status_code=404)    # outside the window, or off the volume
+                factors = scales[level].factors
+                if obb is not None:
+                    eobb = obbmod.expand(obb, obbmod.level_slack(factors))
+                    x0, x1, y0, y1, z0, z1 = region
+                    lo, hi = obbmod.region_extent((x0, y0, z0), (x1 - x0, y1 - y0, z1 - z0), factors)
+                    overlap = obbmod.classify(eobb, lo, hi)
+                    if overlap is obbmod.Overlap.OUTSIDE:
+                        return Response(status_code=404)
+                    straddle = overlap is obbmod.Overlap.STRADDLE
+                if level > 0:
+                    kz, ky, kx = sz, sy, sx            # the cache file to serve
+
+            if level == 0:
+                if region is None:
+                    try:
+                        region = omezarr.chunk_region(size0, settings.chunk_size, kz, ky, kx)
+                    except ValueError:
+                        return Response(status_code=404)
+                x0, x1, y0, y1, z0, z1 = region
 
                 threshold = settings.read_row_bytes_threshold
                 async with semaphore:
@@ -445,25 +574,26 @@ async def _serve_zarr_chunk(settings, fd_cache: FdCache, semaphore: asyncio.Sema
                         return Response(status_code=500)
 
                 # Zarr chunks are always chunk_shape-sized; precomputed clips instead.
-                body = encode_chunk(np.ascontiguousarray(omezarr.pad_chunk(arr, (cz, cy, cx))))
-                _log_access(relpath, "0", chunk_label, False, start)
+                arr = np.ascontiguousarray(omezarr.pad_chunk(arr, (cz, cy, cx)))
+                strategy = {"X-Mrcng-Read-Strategy": choose_strategy(
+                    x0, x1, hdr.dtype.itemsize, threshold).value}
+                _log_access(relpath, "0", chunk_label, False, start, box)
+                if straddle:
+                    arr = arr.copy() if not arr.flags.writeable else arr
+                    await asyncio.to_thread(_zero_outside, arr, region, eobb, factors)
+                    return _masked_response(arr, _source_etag(hdr), obb, strategy)
                 return Response(
-                    content=body,
+                    content=encode_chunk(arr),
                     media_type="application/octet-stream",
                     headers={
                         # Same reasoning as the precomputed scale-0 path: the source
                         # is mutable at this relpath, so revalidate every time.
                         "Cache-Control": "no-cache, must-revalidate",
                         "ETag": _source_etag(hdr),
-                        "X-Mrcng-Read-Strategy": choose_strategy(
-                            x0, x1, hdr.dtype.itemsize, threshold).value,
+                        **strategy,
                     },
                 )
-
-            cache_dir = _cache_dir_for(settings, relpath)
-            fp = _valid_fp(handle, cache_dir, _current_params(settings, hdr), "omezarr")
-            if fp is None or level > len(fp["scales"]):
-                return Response(status_code=404)
+            fp_etag = _fingerprint_etag(fp)
     except MrcFormatError as e:
         return _header_error_response(e)
 
@@ -474,5 +604,15 @@ async def _serve_zarr_chunk(settings, fd_cache: FdCache, semaphore: asyncio.Sema
     if not chunk_path.is_file():
         return Response(status_code=404)
 
-    _log_access(relpath, str(level), chunk_label, True, start)
+    _log_access(relpath, str(level), chunk_label, True, start, box)
+    if straddle:
+        raw = await asyncio.to_thread(chunk_path.read_bytes)
+        arr = np.frombuffer(raw, dtype=hdr_dtype_le(hdr)).reshape(cz, cy, cx).copy()
+        await asyncio.to_thread(_zero_outside, arr, region, eobb, factors)
+        return _masked_response(arr, fp_etag, obb)
     return _cached_file_response(settings, chunk_path)
+
+
+def hdr_dtype_le(hdr) -> np.dtype:
+    """The wire dtype of a chunk body: ``served_dtype``, little-endian."""
+    return np.dtype(hdr.served_dtype).newbyteorder("<")

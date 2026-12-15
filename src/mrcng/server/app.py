@@ -86,13 +86,15 @@ def _cache_dir_for(settings, relpath: str) -> Path:
 
 
 def _log_access(relpath: str, scale_key: str, chunk: str, cache_hit: bool, start: float,
-                crop: "cropmod.Crop | None" = None) -> None:
+                crop: "cropmod.Crop | None" = None, obb=None) -> None:
     entry = {
         "relpath": relpath, "scale_key": scale_key, "chunk": chunk,
         "cache_hit": cache_hit, "duration_ms": round((time.monotonic() - start) * 1000, 2),
     }
     if crop is not None:
         entry["crop"] = cropmod.format_crop(crop)
+    if obb is not None:
+        entry["obb"] = obbmod.format_obb(obb)
     _access_logger.info(json.dumps(entry))
 
 
@@ -479,15 +481,21 @@ def _mask_tag(obb) -> str:
     return hashlib.sha1(obbmod.format_obb(obb).encode()).hexdigest()[:8]
 
 
-def _masked_response(arr: np.ndarray, base_etag: str, obb, extra_headers: dict | None = None) -> Response:
+def _mask_and_encode(arr: np.ndarray, region, eobb, factors) -> bytes:
+    """Mask a copy of ``arr`` and encode it (blocking; run in a thread)."""
+    arr = arr.copy()
+    _zero_outside(arr, region, eobb, factors)
+    return encode_chunk(np.ascontiguousarray(arr))
+
+
+def _masked_response(body: bytes, base_etag: str, obb, extra_headers: dict | None = None) -> Response:
     headers = {
         # Depends on the source (or its cache) and on the box in the URL.
         "Cache-Control": "no-cache, must-revalidate",
         "ETag": f'{base_etag[:-1]}-m{_mask_tag(obb)}"',
     }
     headers.update(extra_headers or {})
-    return Response(content=encode_chunk(np.ascontiguousarray(arr)),
-                    media_type="application/octet-stream", headers=headers)
+    return Response(content=body, media_type="application/octet-stream", headers=headers)
 
 
 def _zero_outside(arr: np.ndarray, region, eobb, factors) -> None:
@@ -541,7 +549,7 @@ async def _serve_zarr_chunk(settings, fd_cache: FdCache, semaphore: asyncio.Sema
                     return Response(status_code=404)    # outside the window, or off the volume
                 factors = scales[level].factors
                 if obb is not None:
-                    eobb = obbmod.expand(obb, obbmod.level_slack(factors))
+                    eobb = obbmod.expand(obb, obbmod.level_slack_xyz(factors))
                     x0, x1, y0, y1, z0, z1 = region
                     lo, hi = obbmod.region_extent((x0, y0, z0), (x1 - x0, y1 - y0, z1 - z0), factors)
                     overlap = obbmod.classify(eobb, lo, hi)
@@ -577,11 +585,10 @@ async def _serve_zarr_chunk(settings, fd_cache: FdCache, semaphore: asyncio.Sema
                 arr = np.ascontiguousarray(omezarr.pad_chunk(arr, (cz, cy, cx)))
                 strategy = {"X-Mrcng-Read-Strategy": choose_strategy(
                     x0, x1, hdr.dtype.itemsize, threshold).value}
-                _log_access(relpath, "0", chunk_label, False, start, box)
+                _log_access(relpath, "0", chunk_label, False, start, box, obb)
                 if straddle:
-                    arr = arr.copy() if not arr.flags.writeable else arr
-                    await asyncio.to_thread(_zero_outside, arr, region, eobb, factors)
-                    return _masked_response(arr, _source_etag(hdr), obb, strategy)
+                    body = await asyncio.to_thread(_mask_and_encode, arr, region, eobb, factors)
+                    return _masked_response(body, _source_etag(hdr), obb, strategy)
                 return Response(
                     content=encode_chunk(arr),
                     media_type="application/octet-stream",
@@ -604,12 +611,18 @@ async def _serve_zarr_chunk(settings, fd_cache: FdCache, semaphore: asyncio.Sema
     if not chunk_path.is_file():
         return Response(status_code=404)
 
-    _log_access(relpath, str(level), chunk_label, True, start, box)
+    _log_access(relpath, str(level), chunk_label, True, start, box, obb)
     if straddle:
-        raw = await asyncio.to_thread(chunk_path.read_bytes)
-        arr = np.frombuffer(raw, dtype=hdr_dtype_le(hdr)).reshape(cz, cy, cx).copy()
-        await asyncio.to_thread(_zero_outside, arr, region, eobb, factors)
-        return _masked_response(arr, fp_etag, obb)
+        dtype = hdr_dtype_le(hdr)
+        async with semaphore:
+            raw = await asyncio.to_thread(chunk_path.read_bytes)
+        if len(raw) != cz * cy * cx * dtype.itemsize:
+            _logger.error("cached chunk %s has %d bytes, expected %d", chunk_path,
+                          len(raw), cz * cy * cx * dtype.itemsize)
+            return Response(status_code=500)
+        arr = np.frombuffer(raw, dtype=dtype).reshape(cz, cy, cx)
+        body = await asyncio.to_thread(_mask_and_encode, arr, region, eobb, factors)
+        return _masked_response(body, fp_etag, obb)
     return _cached_file_response(settings, chunk_path)
 
 

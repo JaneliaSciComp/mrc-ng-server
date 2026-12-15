@@ -74,11 +74,13 @@ def plain_level(client, level, size_xyz):
 def reference_keep(obb, level_voxels_xyz_origin, shape_zyx, factors):
     """Per-voxel loop straight from the definition. No vectorising, no shared code."""
     h = np.array(obb.axes).T
-    slack = 0.0 if max(factors) <= 1 else max(factors) / 2.0
+    # A voxel with factor f spans f level-0 voxels on that axis (none if f == 1);
+    # each box axis grows by the reach of that slack box along its direction.
+    slack_xyz = np.array([0.0 if f <= 1 else f / 2.0 for f in factors])
     cols = []
     for i in range(3):
         n = np.linalg.norm(h[:, i])
-        cols.append(h[:, i] * (n + slack) / n)
+        cols.append(h[:, i] * (n + np.abs(h[:, i] / n) @ slack_xyz) / n)
     hinv = np.linalg.inv(np.array(cols).T)
     keep = np.zeros(shape_zyx, dtype=bool)
     for z in range(shape_zyx[0]):

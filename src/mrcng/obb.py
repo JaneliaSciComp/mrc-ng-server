@@ -29,6 +29,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+_EPS = 1e-9   # boundary tolerance shared by aabb, classify and keep_mask
+
 from mrcng.crop import Crop
 
 # Reject degenerate boxes: a half-axis shorter than this (voxels) is not a box.
@@ -82,14 +84,23 @@ def format_obb(obb: Obb) -> str:
     return "_".join(repr(float(n)) for n in nums)
 
 
-def expand(obb: Obb, slack: float) -> Obb:
-    """The box grown by ``slack`` voxels along each of its own axes."""
-    if slack <= 0:
+def expand(obb: Obb, slack) -> Obb:
+    """The box grown along each of its own axes.
+
+    ``slack`` is a number of voxels (the same for every axis), or a per-volume-axis
+    (x, y, z) triple: each box axis then grows by the reach of that slack box
+    along its own direction, ``sum_j |u_j| * slack_j``."""
+    per_axis = not np.isscalar(slack)
+    if (not per_axis and slack <= 0) or (per_axis and max(slack) <= 0):
         return obb
     axes = []
     for a in obb.axes:
         n = float(np.linalg.norm(a))
-        k = (n + slack) / n
+        if per_axis:
+            g = sum(abs(v) / n * s for v, s in zip(a, slack))
+        else:
+            g = slack
+        k = (n + g) / n
         axes.append(tuple(k * v for v in a))
     return Obb(center=obb.center, axes=tuple(axes))
 
@@ -106,8 +117,9 @@ def aabb(obb: Obb, size_xyz) -> Crop:
     as a half-open level-0 Crop clamped to the volume. ValueError if it misses
     the volume entirely."""
     pts = corners(obb)
-    lo = [max(math.ceil(v), 0) for v in pts.min(axis=0)]
-    hi = [min(math.floor(v) + 1, int(n)) for v, n in zip(pts.max(axis=0), size_xyz)]
+    # Same tolerance as keep_mask/classify: a centre exactly on a face stays in.
+    lo = [max(math.ceil(v - _EPS), 0) for v in pts.min(axis=0)]
+    hi = [min(math.floor(v + _EPS) + 1, int(n)) for v, n in zip(pts.max(axis=0), size_xyz)]
     if any(l >= h for l, h in zip(lo, hi)):
         raise ValueError(f"box lies outside the volume of size {tuple(size_xyz)}")
     return Crop(lo=tuple(lo), hi=tuple(hi))
@@ -128,7 +140,7 @@ def classify(obb: Obb, lo_xyz, hi_xyz) -> Overlap:
     corner_pts = np.array([[lo[0] if i == 0 else hi[0], lo[1] if j == 0 else hi[1],
                             lo[2] if k == 0 else hi[2]]
                            for i, j, k in itertools.product((0, 1), repeat=3)])
-    eps = 1e-9
+    eps = _EPS
     if np.all(np.abs(_normalised(obb, corner_pts)) <= 1.0 + eps):
         return Overlap.INSIDE
 
@@ -159,6 +171,12 @@ def level_slack(factors) -> float:
     return 0.0 if f <= 1 else f / 2.0
 
 
+def level_slack_xyz(factors) -> tuple:
+    """Per-volume-axis version of ``level_slack``: an axis that is not downsampled
+    (e.g. z of an image stack) gets no slack."""
+    return tuple(0.0 if f <= 1 else f / 2.0 for f in factors)
+
+
 def region_extent(origin_xyz, count_xyz, factors):
     """(lo, hi) level-0 coordinates of the first and last voxel centres of a
     block of ``count`` voxels starting at level voxel ``origin``."""
@@ -172,7 +190,7 @@ def keep_mask(obb: Obb, origin_xyz, shape_zyx, factors) -> np.ndarray:
 
     ``origin_xyz`` is the level-voxel index of the block's first voxel,
     ``shape_zyx`` its extent. ``obb`` must already be expanded for the level
-    (``expand(obb, level_slack(factors))``)."""
+    (``expand(obb, level_slack_xyz(factors))``)."""
     nz, ny, nx = shape_zyx
     f = factors
     px = ((origin_xyz[0] + np.arange(nx)) * f[0] + (f[0] - 1) / 2.0 - obb.center[0])[None, None, :]
@@ -182,5 +200,5 @@ def keep_mask(obb: Obb, origin_xyz, shape_zyx, factors) -> np.ndarray:
     inside = np.ones((nz, ny, nx), dtype=bool)
     for i in range(3):
         t = inv[i, 0] * px + inv[i, 1] * py + inv[i, 2] * pz
-        inside &= np.abs(t) <= 1.0 + 1e-9
+        inside &= np.abs(t) <= 1.0 + _EPS
     return inside

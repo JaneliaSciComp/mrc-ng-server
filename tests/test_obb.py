@@ -190,3 +190,9 @@ def test_region_extent_uses_voxel_centres():
     assert obbmod.region_extent((0, 0, 0), (4, 4, 4), (1, 1, 1)) == ([0, 0, 0], [3, 3, 3])
     lo, hi = obbmod.region_extent((2, 0, 1), (3, 2, 1), (2, 2, 1))
     assert lo == [4.5, 0.5, 1.0] and hi == [8.5, 2.5, 1.0]
+
+
+def test_expand_per_axis_slack_skips_undownsampled_axis():
+    o = obbmod.Obb(center=(10, 10, 10), axes=((4, 0, 0), (0, 4, 0), (0, 0, 4)))
+    e = obbmod.expand(o, obbmod.level_slack_xyz((4, 4, 1)))
+    assert e.axes[0] == (6.0, 0.0, 0.0) and e.axes[2] == (0.0, 0.0, 4.0)

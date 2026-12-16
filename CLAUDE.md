@@ -37,6 +37,20 @@ metadata cost weeks last time.
   padding off when it is `omezarr/` — forgetting that averages zeros into edge
   voxels at level 2+. `fingerprint["formats"]` says which layouts exist; a
   format not listed is served as no cache.
+- Cropped views (`crop.py`, `obb.py`, `/omezarr-crop/`, `/omezarr-obb/`) are
+  request-time views over the existing cache, so they are **not** derivation
+  and need no `DERIVATION_VERSION` bump. But their window arithmetic must agree
+  with how the cache lays out chunks: a cached level's crop chunk is the source
+  chunk at `k + origin // chunk_size` and nothing else, so changing the chunk
+  grid or the scale plan breaks crops silently. `tests/test_crop.py` and
+  `tests/test_server_crop.py` pin the arithmetic against a real built cache.
+- A crop `Window` is `aligned` (cached levels: a file remap) or not (level 0,
+  read live: exact origin, no chunk to remap). `to_source_chunk` refuses the
+  second; use `window_chunk_region`. Mixing them up serves the wrong voxels.
+- `/omezarr-obb/` masks a **copy** of a chunk. Never write a masked chunk back
+  into the cache, and never mask in place on a buffer you did not copy. Voxel
+  centres are on integer coordinates (OME-Zarr), and a coarse voxel's centre is
+  `g*f + (f-1)/2`; the mask and the group `translation` must keep agreeing.
 - `hdr.dtype` is the on-disk dtype; `hdr.served_dtype` is the on-the-wire
   dtype. They differ only for MRC mode 12 (float16 widens to float32 because
   Neuroglancer can't render float16). Every byte offset/itemsize calculation
